@@ -3,3 +3,5 @@
 *.mp4
 *.mkv
 *.ts
+cdm_output/
+video_keys.txt

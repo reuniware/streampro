@@ -300,3 +300,139 @@ cargo build --release
 - PlayReady DRM : docs.microsoft.com/playready
 - Crate quick-xml : docs.rs/quick-xml
 - Crate reqwest : docs.rs/reqwest
+
+---
+
+## 9. Extraction CDM Widevine L3
+
+### Approche : émulateur Android + KeyDive + Frida
+
+#### Images système compatibles
+
+| Image | Root ADB | Widevine | Résultat |
+|---|---|---|---|
+| Google APIs (sans Play Store) API 34 | ✅ Oui | ❌ Absent | Échec |
+| Google Play Store API 37 | ❌ Non | ✅ APEX présent | Frida pas de root → échec |
+| Google Play Store API 33 | ❌ Non | ✅ APEX présent | Frida pas de root → échec |
+| **Google APIs (sans Play Store) API 30** | ✅ Oui | ✅ Présent | **Succès !** |
+
+**Règle** : Seule l'image Google APIs API 30 (Android 11) combine root ADB et Widevine L3.
+
+#### Étapes d'extraction
+
+```bash
+# 1. Installer l'image système et créer l'AVD
+sdkmanager --install "system-images;android-30;google_apis;x86_64" "platforms;android-30"
+avdmanager create avd -n Widevine30 -k "system-images;android-30;google_apis;x86_64" -d "pixel_4"
+
+# 2. Booter l'émulateur (headless)
+emulator -avd Widevine30 -no-window -no-audio -gpu swiftshader_indirect -writable-system
+
+# 3. Installer Frida Server
+pip install frida-tools keydive
+# Télécharger frida-server-android-x86_64 depuis GitHub releases
+adb push frida-server /data/local/tmp/frida-server
+adb shell "chmod 755 /data/local/tmp/frida-server && nohup /data/local/tmp/frida-server -D &"
+
+# 4. Passer en root (indispensable pour hook le process Widevine)
+adb root
+
+# 5. Extraire le CDM
+keydive -s emulator-5554 -w -a web -o ./cdm_output
+```
+
+#### Fichiers produits
+```
+cdm_output/Google/sdk_gphone_x86_64/22592/{id}/
+├── client_id.bin
+├── google_sdk_gphone_x86_64_..._l3.wvd   ← Fichier CDM utilisable
+└── private_key.pem
+```
+
+### Pièges rencontrés
+
+**Git Bash + adb sur Windows** : Git Bash convertit les chemins Unix (`/data/local/`) en chemins Windows. Solution : `MSYS_NO_PATHCONV=1 adb ...`
+
+**Permissions `/data/local/`** : L'utilisateur `shell` n'a pas les droits d'écriture. Utiliser `/data/local/tmp/`.
+
+**Images Play Store = pas de root** : `adb root` échoue sur "production builds". Les images sans Play Store ont root mais pas Widevine. Seule API 30 Google APIs combine les deux.
+
+**Version Frida** : La version de `frida-tools` (Python) doit correspondre à celle du `frida-server` (Android).
+
+---
+
+## 10. Serveur de licence DRMToday — Analyse
+
+### Endpoints distincts par DRM
+
+| DRM | Endpoint | Content-Type | Format body |
+|---|---|---|---|
+| **PlayReady** | `lic.drmtoday.com/license-proxy-headerauth/drmtoday/RightsManager.asmx` | `text/xml` | SOAP/XML |
+| **Widevine** | `lic.drmtoday.com/license-proxy-widevine/cenc/` | `application/octet-stream` | Protobuf |
+
+### Headers d'authentification
+
+La requête de licence nécessite un **JWT** dans le header `x-dt-auth-token`. Ce token est généré par l'API M6/6play au chargement de la page et contient :
+
+```json
+{
+  "optData": {"merchant": "m6", "sessionId": "6play", "userId": "..."},
+  "crt": [{
+    "assetId": "dashcenc_M6",
+    "op": {
+      "config": {
+        "HD": {
+          "PlayReady": {"minSL": 3000},
+          "WidevineM": {"minSL": 5, "requireHDCP": "HDCP_V1"}
+        },
+        "SD": {
+          "PlayReady": {"minSL": 2000},
+          "WidevineM": {"minSL": 1, "requireHDCP": "HDCP_NONE"}
+        },
+        "VIDEO_AUDIO": {
+          "PlayReady": {"minSL": 2000},
+          "WidevineM": {"minSL": 1, "requireHDCP": "HDCP_NONE"}
+        }
+      },
+      "outputProtection": {"analogue": false, "digital": false},
+      "profile": {"type": "purchase"}
+    }
+  }],
+  "iat": 1784057087
+}
+```
+
+### Blocage L1/L3
+
+- **HD (1080p)** : `WidevineM.minSL=5` → exige **L1** (matériel, TEE)
+- **SD** : `WidevineM.minSL=1` → permet **L3** (logiciel)
+- Notre CDM extrait est **L3** → ne peut pas déchiffrer le flux HD
+
+Le serveur accepte l'auth token (HTTP 400 sur body dummy) mais rejette le challenge Widevine réel (HTTP 403) car le CDM L3 ne satisfait pas la politique de sécurité HD.
+
+### Capturer le token depuis le navigateur
+
+1. F12 → Network → filtrer par `RightsManager` ou `drmtoday`
+2. Lancer la lecture → la requête POST apparaît
+3. Copier le header `x-dt-auth-token` (JWT)
+4. Le token a une durée de vie limitée (probablement 1-2h)
+
+---
+
+## 11. Script Python `get_keys.py`
+
+Utilise `pywidevine` pour charger le CDM `.wvd` et obtenir les clés de déchiffrement :
+
+```bash
+pip install pywidevine requests
+python get_keys.py
+```
+
+Le script :
+1. Charge le CDM Widevine L3 depuis le fichier `.wvd`
+2. Parse le PSSH du MPD pour obtenir le KID
+3. Génère un challenge de licence Widevine (protobuf)
+4. L'envoie au serveur DRMToday avec le header `x-dt-auth-token`
+5. Parse la réponse pour extraire les clés AES-128
+
+**Note** : Nécessite un token d'authentification frais et un CDM de niveau de sécurité suffisant pour le contenu.
