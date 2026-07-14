@@ -4,6 +4,36 @@
 
 ---
 
+## Objectif & Resultat
+
+**Objectif :** Telecharger l'integralite du replay video (audio + video) du quart de finale Norvege/Angleterre de la Coupe du Monde 2026 diffuse sur M6.fr, et si possible le match live du soir.
+
+### Bilan
+
+| Composant | Statut | Detail |
+|---|---|---|
+| **Audio** (AAC 96kbps, 2h44) | ✅ **OK** | 115 MB telecharges avec `streampro` en ~10s |
+| **Video** (H.264 1080p, 4.8 Mbps) | ❌ **KO** | Bloque par DRM Widevine L1 (notre CDM est L3) |
+| **Outil Rust `streampro`** | ✅ **OK** | Downloader DASH fonctionnel (MPD parsing, telechargement parallele, progress bar) |
+| **Extraction CDM Widevine** | ✅ **OK** | CDM L3 extrait d'un emulateur Android API 30 via KeyDive + Frida |
+| **Obtention cles video** | ❌ **KO** | Le serveur DRMToday exige un CDM L1 (minSL=5) pour la HD. Notre L3 est rejete (HTTP 403). |
+
+### Cause racine de l'echec video
+
+Le token JWT d'authentification delivre par M6/DRMToday impose des politiques de securite par qualite :
+- **HD (1080p)** : `WidevineM.minSL=5` → exige CDM **L1** (materiel, TEE)
+- **SD** : `WidevineM.minSL=1` → autorise CDM **L3** (logiciel)
+
+Le flux video de M6 est en 1080p uniquement → CDM L3 insuffisant → impossible de dechiffrer.
+
+### Ce qui reste possible
+
+- **Audio live** : streampro peut etre adapte aux flux `type="dynamic"` (live) en ~50 lignes de code
+- **Video SD** (si disponible) : le CDM L3 suffirait, mais M6 ne semble pas proposer de flux SD
+- **Screen recording** (OBS) : seule methode fonctionnelle pour capturer la video aujourd'hui
+
+---
+
 ## 1. Infrastructure de streaming M6/Bedrock
 
 ### Architecture CDN
