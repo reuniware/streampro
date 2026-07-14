@@ -5,3 +5,6 @@
 *.ts
 cdm_output/
 video_keys.txt
+
+# Android leak
+*netsim*
